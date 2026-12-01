@@ -33,6 +33,9 @@ class BatchCallResult<K, T> {
 /// preferences, so endpoints fetched recently are skipped on refresh.
 class ApiCaller {
   static const requestTimeout = Duration(seconds: 20);
+  /// For timetable archives, which servers can take a minute or more to
+  /// start sending: BODS builds each region's file when it's asked for.
+  static const archiveTimeout = Duration(minutes: 5);
 
   static String _fetchedKey(String providerCode, String endpointName) =>
       "${providerCode}_${endpointName}_last_fetched";

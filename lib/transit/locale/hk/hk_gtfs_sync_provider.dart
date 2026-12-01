@@ -99,7 +99,7 @@ class HkGtfsSyncProvider implements GtfsSyncProvider {
     }
     final http.StreamedResponse response;
     try {
-      response = await client.send(request).timeout(ApiCaller.requestTimeout);
+      response = await client.send(request).timeout(ApiCaller.archiveTimeout);
     } catch (e) {
       closeClient();
       rethrow;

@@ -8,7 +8,7 @@ import 'package:transport_alarm/transit/services/api_caller.dart';
 /// Writes [response]'s body to [file], reporting how much of [fileName] has
 /// downloaded. The bar fills when the server sends the size; otherwise it
 /// stays indeterminate and only the amount so far is shown.
-/// A stall longer than [ApiCaller.requestTimeout] between chunks fails the
+/// A stall longer than [ApiCaller.archiveTimeout] between chunks fails the
 /// download with a TimeoutException.
 Future<void> downloadToFile(
   http.StreamedResponse response,
@@ -45,7 +45,7 @@ Future<void> downloadToFile(
   try {
     report();
     await for (final chunk
-        in response.stream.timeout(ApiCaller.requestTimeout)) {
+        in response.stream.timeout(ApiCaller.archiveTimeout)) {
       sink.add(chunk);
       received += chunk.length;
       // Report every tenth of a megabyte rather than every chunk.
@@ -62,3 +62,25 @@ Future<void> downloadToFile(
 }
 
 String _megabytes(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+
+/// Whether [file] ends with a zip's end-of-central-directory record, which
+/// a download cut short is missing. The record sits in the last 22 bytes,
+/// or up to 64 KB before them when the archive has a comment.
+Future<bool> isCompleteZip(File file) async {
+  final length = await file.length();
+  if (length < 22) return false;
+  final start = length > 22 + 0xFFFF ? length - 22 - 0xFFFF : 0;
+  final handle = await file.open();
+  try {
+    await handle.setPosition(start);
+    final tail = await handle.read(length - start);
+    for (var i = tail.length - 22; i >= 0; i--) {
+      if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    await handle.close();
+  }
+}

@@ -55,11 +55,65 @@ class GbGtfsSyncProvider implements GtfsSyncProvider {
           .where((area) => area.isNotEmpty)
           .toSet();
 
-  /// The selected ATCO areas, so changing them makes the data stale.
+  /// The selected ATCO areas, so changing them makes the data stale. With
+  /// more than one region, it also says service IDs are kept apart by
+  /// region, so data imported before they were is downloaded again.
   Future<String?> _areaSignature() async {
     final selectedAreas = await _selectedAreas();
     if (selectedAreas.isEmpty) return null;
-    return (selectedAreas.toList()..sort()).join(',');
+    final areas = (selectedAreas.toList()..sort()).join(',');
+    final regions = await _requiredRegions(selectedAreas);
+    return regions.length > 1 ? '$areas;services-by-region' : areas;
+  }
+
+  /// The BODS regions whose archives cover [selectedAreas].
+  Future<Set<String>> _requiredRegions(Set<String> selectedAreas) async {
+    final atcoCodes = jsonDecode(
+      await rootBundle.loadString("lib/transit/locale/gb/atco.json"),
+    ) as Map<String, dynamic>;
+    final requiredRegions = <String>{};
+    for (final atcoCode in selectedAreas) {
+      final entry = atcoCodes[atcoCode];
+      if (entry is Map<String, dynamic>) {
+        final region = entry['region'];
+        if (region is String && region.isNotEmpty) {
+          requiredRegions.add(region);
+        }
+      }
+    }
+    return requiredRegions;
+  }
+
+  /// Downloads [region]'s archive to [zipFile], failing if it's incomplete.
+  Future<void> _downloadRegion(
+    http.Client client,
+    Uri uri,
+    String region,
+    File zipFile,
+    ProgressCallback? onProgress,
+  ) async {
+    final response = await client
+        .send(http.Request('GET', uri))
+        .timeout(ApiCaller.archiveTimeout);
+
+    if (response.statusCode != HttpStatus.ok) {
+      await response.stream.drain<void>();
+      throw HttpException(
+        'Failed to download $region GTFS archive '
+        '(HTTP ${response.statusCode}).',
+        uri: uri,
+      );
+    }
+
+    await downloadToFile(
+      response,
+      zipFile,
+      fileName: '$region.zip',
+      onProgress: onProgress,
+    );
+    if (!await isCompleteZip(zipFile)) {
+      throw HttpException('The $region GTFS archive download was incomplete.', uri: uri);
+    }
   }
 
   /// Downloads only datasets returned for selected areas and atomically installs them.
@@ -76,20 +130,7 @@ class GbGtfsSyncProvider implements GtfsSyncProvider {
       );
     }
 
-    final atcoCodes = jsonDecode(
-      await rootBundle.loadString("lib/transit/locale/gb/atco.json"),
-    ) as Map<String, dynamic>;
-    final requiredRegions = <String>{};
-    for (final atcoCode in selectedAreas) {
-      final entry = atcoCodes[atcoCode];
-      if (entry is Map<String, dynamic>) {
-        final region = entry['region'];
-        if (region is String && region.isNotEmpty) {
-          requiredRegions.add(region);
-        }
-      }
-    }
-
+    final requiredRegions = await _requiredRegions(selectedAreas);
     if (requiredRegions.isEmpty) {
       throw StateError(
         'No GTFS download regions were found for the selected ATCO areas.',
@@ -113,25 +154,16 @@ class GbGtfsSyncProvider implements GtfsSyncProvider {
         final regionKey = region.toLowerCase().replaceAll(RegExp(r'\s+'), '_');
         final uri = Uri.parse('$_regionDownloadBaseUrl/$regionKey/');
         final zipFile = File('${workDirectory.path}/$regionKey.zip');
-        final response = await client
-            .send(http.Request('GET', uri))
-            .timeout(ApiCaller.requestTimeout);
-
-        if (response.statusCode != HttpStatus.ok) {
-          await response.stream.drain<void>();
-          throw HttpException(
-            'Failed to download $region GTFS archive '
-            '(HTTP ${response.statusCode}).',
-            uri: uri,
-          );
+        // Tried twice: a download can stop early without an error.
+        for (var attempt = 1; ; attempt++) {
+          try {
+            await _downloadRegion(client, uri, region, zipFile, onProgress);
+            break;
+          } on Exception {
+            cancelToken?.throwIfCancelled();
+            if (attempt >= 2) rethrow;
+          }
         }
-
-        await downloadToFile(
-          response,
-          zipFile,
-          fileName: '$region.zip',
-          onProgress: onProgress,
-        );
 
         // Imported before the next download, keeping one archive on disk at
         // a time. Stops are filtered by area here; the sync service then keeps
@@ -152,6 +184,8 @@ class GbGtfsSyncProvider implements GtfsSyncProvider {
               onProgress,
               interpolateMissingArrivalTimes: LocaleRegistry.getLocale(locale)
                   .matchingRequired,
+              // Each region numbers its services from 1.
+              serviceIdPrefix: '$regionKey:',
               stopFilter: (header, row) {
                 stopIdColumn ??= header.indexOf('stop_id');
                 if (stopIdColumn! < 0) {

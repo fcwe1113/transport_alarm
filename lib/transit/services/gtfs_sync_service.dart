@@ -47,11 +47,16 @@ class GtfsSyncService {
 
   /// Extracts and inserts the GTFS archive, pruning dependent rows when a stop
   /// filter is supplied. With no filter, files keep the legacy import behavior.
+  ///
+  /// [serviceIdPrefix] is put before every service ID, for archives imported
+  /// into one database whose service IDs can clash: UK regions each number
+  /// their services from 1.
   Future<void> parseAndStoreGtfsArchive(
     File zipFile,
     ProgressCallback? onProgress, {
     bool interpolateMissingArrivalTimes = true,
     bool Function(List<dynamic> header, List<dynamic> row)? stopFilter,
+    String serviceIdPrefix = '',
   }) async {
     onProgress?.call(AppStrings.text('transit.gtfs_updating'), null);
     const requiredFiles = [
@@ -119,6 +124,7 @@ class GtfsSyncService {
         stopFilter,
         onProgress,
         extractedFiles.length,
+        serviceIdPrefix,
       );
 
       if (interpolateMissingArrivalTimes) {
@@ -145,6 +151,7 @@ class GtfsSyncService {
     bool Function(List<dynamic> header, List<dynamic> row)? stopFilter,
     ProgressCallback? onProgress,
     int totalFiles,
+    String serviceIdPrefix,
   ) async {
     final indexes = <_TemporaryIndex>[];
     try {
@@ -162,6 +169,7 @@ class GtfsSyncService {
         includedTripIds,
         includedRouteIds,
         includedServiceIds,
+        serviceIdPrefix,
       );
     } catch (e) {
       debugPrint("GTFS import failed: $e");
@@ -182,8 +190,22 @@ class GtfsSyncService {
     _TemporaryIndex includedTripIds,
     Set<String> includedRouteIds,
     Set<String> includedServiceIds,
+    String serviceIdPrefix,
   ) async {
     final allowAllStops = stopFilter ?? (header, row) => true;
+
+    /// [rows] with [serviceIdPrefix] before each service ID, changed in place.
+    List<List<dynamic>> withPrefixedServiceIds(List<dynamic> header, List<List<dynamic>> rows) {
+      if (serviceIdPrefix.isEmpty) return rows;
+      final index = header.indexOf('service_id');
+      if (index < 0) return rows;
+      for (final row in rows) {
+        if (row.length <= index) continue;
+        final id = row[index].toString().trim();
+        if (id.isNotEmpty) row[index] = '$serviceIdPrefix$id';
+      }
+      return rows;
+    }
     var parsedCount = 0;
 
     Future<void> parseWithHeader(
@@ -290,11 +312,11 @@ class GtfsSyncService {
         final candidateIds =
             rows.map(tripId).where((id) => id.isNotEmpty).toSet();
         final includedIds = await includedTripIds.findExisting(candidateIds);
-        return rows.where((row) {
+        return withPrefixedServiceIds(header, rows.where((row) {
           return includedIds.contains(tripId(row)) &&
               routeId(row).isNotEmpty &&
               serviceId(row).isNotEmpty;
-        }).toList();
+        }).toList());
       },
       afterBatch: (header, rows) async {
         final routeId = _columnReader(header, 'route_id');
@@ -324,7 +346,9 @@ class GtfsSyncService {
       _db.batchInsertCalendar,
       filterBatch: (header, rows) async {
         final serviceId = _columnReader(header, 'service_id');
-        return rows.where((row) => includedServiceIds.contains(serviceId(row))).toList();
+        return withPrefixedServiceIds(header, rows)
+            .where((row) => includedServiceIds.contains(serviceId(row)))
+            .toList();
       },
     );
 
@@ -333,7 +357,9 @@ class GtfsSyncService {
       _db.batchInsertCalendarDates,
       filterBatch: (header, rows) async {
         final serviceId = _columnReader(header, 'service_id');
-        return rows.where((row) => includedServiceIds.contains(serviceId(row))).toList();
+        return withPrefixedServiceIds(header, rows)
+            .where((row) => includedServiceIds.contains(serviceId(row)))
+            .toList();
       },
     );
   }
